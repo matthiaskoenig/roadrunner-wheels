@@ -6,7 +6,7 @@ A package index of the python wheels of the branch `develop` of [libRoadRunner](
 https://matthiaskoenig.github.io/roadrunner-wheels/simple/
 ```
 
-Every push to `develop` of sys-bio/roadrunner builds wheels for linux (manylinux_2_28 x86_64), macOS (arm64, x86_64) and windows (x86_64), one `abi3` wheel per platform for python 3.10 and newer, as artifacts which expire after 90 days. The workflow [`sync`](.github/workflows/sync.yml) runs daily, takes the wheels of the latest successful build, gives them a version of their own and keeps them as the assets of a [release](https://github.com/matthiaskoenig/roadrunner-wheels/releases) of this repository, from which it writes the index to GitHub Pages.
+Every push to `develop` of sys-bio/roadrunner builds wheels for linux (manylinux_2_28 x86_64), macOS (arm64, x86_64) and windows (x86_64), one `abi3` wheel per platform for python 3.10 and newer, as artifacts which expire after 90 days. The workflow [`sync`](.github/workflows/sync.yml) runs daily, takes the wheels of the latest build which built and tested them (a run which concluded `success`, or one in which only jobs which are not about a wheel failed or were cancelled, e.g. a debug build or a consumer of CMake, which its release notes name), gives them a version of their own and keeps them as the assets of a [release](https://github.com/matthiaskoenig/roadrunner-wheels/releases) of this repository, from which it writes the index to GitHub Pages.
 
 ## Channels
 

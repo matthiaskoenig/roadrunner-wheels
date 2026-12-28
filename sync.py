@@ -4,9 +4,17 @@ Every push to the branch `develop` of sys-bio/roadrunner builds the python
 wheels of libroadrunner and rrplugins as artifacts of its workflow
 `BuildRoadRunner`, all of them with the version of the branch, e.g. `2.11.1`,
 and they expire after 90 days. This script gives the wheels of the latest
-successful build a version of their own and keeps them as the assets of a
-release of this repository, from which it writes a static package index
-(PEP 503, with the core metadata of PEP 658), served by GitHub Pages.
+build a version of their own and keeps them as the assets of a release of
+this repository, from which it writes a static package index (PEP 503, with
+the core metadata of PEP 658), served by GitHub Pages.
+
+The latest build of `develop` is the newest run which built and tested the
+wheels: a run which concluded `success`, or one in which every job of a wheel
+succeeded and which has the wheels of every platform, although another job of
+it failed or was cancelled (a debug build, a consumer of CMake, a package of
+Julia). Such a job says nothing about the wheels, and waiting for a run
+without one kept the index on an old build for weeks; the release notes name
+the conclusion of the run and the jobs which did not succeed.
 
 The builds come in two channels, each with an index of its own: `develop`, the
 branch of sys-bio/roadrunner, and `patched`, the branch `develop-patched` of
@@ -93,8 +101,20 @@ RUNNERS = {
     "macosx_*_x86_64": "macos-15-intel",
     "win_amd64": "windows-latest",
 }
+# the artifacts with the wheels of the platforms: a run of `develop` is
+# published only when it has all of them (`built_the_wheels`)
+PLATFORM_ARTIFACTS = (
+    re.compile(r"-python-wheels-manylinux"),
+    re.compile(r"-python-wheels-macos-.*arm64"),
+    re.compile(r"-python-wheels-macos-.*x86_64"),
+    re.compile(r"-python-wheels-windows"),
+)
+# the jobs of a run which test a wheel, by their name: the jobs which build
+# one are known by the artifact of the wheels they upload
+WHEEL_JOB = re.compile(r"\bwheel\b")
 # the builds of `develop` of upstream which are searched for the one a build
-# of patches sits on (`base_run_number`)
+# of patches sits on (`base_run_number`), and for the newest one which built
+# the wheels (`latest_run`)
 BASE_RUNS = 30
 REPOSITORY = os.environ.get("GITHUB_REPOSITORY", "matthiaskoenig/roadrunner-wheels")
 PAGES_URL = "https://matthiaskoenig.github.io/roadrunner-wheels"
@@ -120,9 +140,10 @@ class Channel:
     tag_prefix: str
     #: what the channel is, for the index and the release notes
     description: str
-    #: whether the run must have concluded `success`: a build of our patches
-    #: is published when a job of a platform failed as well (the macos-intel
-    #: jobs of the fork do), with the platforms it built
+    #: whether a run which did not conclude `success` must have built and
+    #: tested the wheels of every platform (`built_the_wheels`): a build of
+    #: our patches is published when a job of a platform failed as well (the
+    #: macos-intel jobs of the fork do), with the platforms it built
     require_success: bool = True
     #: whether the build must have a wheel of every package and platform
     require_complete: bool = True
@@ -276,7 +297,7 @@ def reversion(wheel: Path, version: str, out: Path) -> Path:
             data = zin.read(info)
             if name == dist_info + "METADATA":
                 data, n = re.subn(
-                    rb"^Version: .*$", f"Version: {version}".encode(), data, count=1, flags=re.M
+                    rb"^Version: .*$", f"Version: {version}".encode(), data, count=1, flags=re.MULTILINE
                 )
                 if n != 1:
                     raise ValueError(f"no version in the metadata of {wheel.name}")
@@ -469,20 +490,85 @@ def _asset_sha256(asset: dict) -> str:
 # --- publishing ------------------------------------------------------------
 
 
+def unsuccessful_jobs(channel: Channel, run_id: int) -> list[tuple[str, str]]:
+    """The jobs of a run which did not succeed, with their conclusion.
+
+    Returns:
+        The name and the conclusion of every job of the latest attempt of the
+        run which neither succeeded nor was skipped.
+    """
+    path = f"repos/{channel.repo}/actions/runs/{run_id}/jobs?per_page=100&filter=latest"
+    return [
+        (job["name"], str(job["conclusion"]))
+        for job in gh_items(path, "jobs")
+        if job["conclusion"] not in ("success", "skipped")
+    ]
+
+
+def built_the_wheels(channel: Channel, run: dict) -> str | None:
+    """Check that a run built and tested the wheels of every platform.
+
+    A run which concluded `success` did. A run which did not is still a
+    build of the wheels when the jobs which failed or were cancelled are no
+    jobs of a wheel: it has the artifact of the wheels of every platform,
+    which a job uploads after it built them, and every job which tests a
+    wheel succeeded.
+
+    Args:
+        channel: the channel of the run.
+        run: the run, completed.
+
+    Returns:
+        `None` for a run which built and tested the wheels, else the reason
+        why it did not.
+    """
+    if run["conclusion"] == "success":
+        return None
+    path = f"repos/{channel.repo}/actions/runs/{run['id']}/artifacts?per_page=100"
+    names = [a["name"] for a in gh_items(path, "artifacts") if not a["expired"]]
+    without = [
+        pattern.pattern
+        for pattern in PLATFORM_ARTIFACTS
+        if not any(ARTIFACT.match(name) and pattern.search(name) for name in names)
+    ]
+    if without:
+        return f"it has no artifact of the wheels `{'`, `'.join(without)}`"
+    failed = [
+        f"{name} ({conclusion})"
+        for name, conclusion in unsuccessful_jobs(channel, run["id"])
+        if WHEEL_JOB.search(name)
+    ]
+    if failed:
+        return f"jobs of its wheels did not succeed: {', '.join(failed)}"
+    return None
+
+
 def latest_run(channel: Channel) -> dict:
     """The latest run of the workflow of the branch of a channel.
 
-    The latest successful one, or, for a channel which does not require a
-    successful run (`patched`), the latest completed one.
+    For a channel which requires it, the newest completed run which built and
+    tested the wheels (`built_the_wheels`), and else (`patched`) the newest
+    completed one.
+
+    Raises:
+        SystemExit: when none of the `BASE_RUNS` newest runs is one.
     """
-    status = "success" if channel.require_success else "completed"
     runs = gh_api(
         f"repos/{channel.repo}/actions/workflows/{WORKFLOW}/runs"
-        f"?branch={channel.branch}&event={channel.event}&status={status}&per_page=1"
+        f"?branch={channel.branch}&event={channel.event}&status=completed"
+        f"&per_page={BASE_RUNS}"
     )["workflow_runs"]
-    if not runs:
-        raise SystemExit(f"no {status} run of {WORKFLOW} on {channel.branch}")
-    return runs[0]
+    for run in runs:
+        if not channel.require_success:
+            return run
+        reason = built_the_wheels(channel, run)
+        if reason is None:
+            return run
+        print(f"run {run['id']} concluded {run['conclusion']} and is skipped: {reason}")
+    raise SystemExit(
+        f"no run of {WORKFLOW} on {channel.branch} among the {len(runs)} newest "
+        "completed ones which built the wheels"
+    )
 
 
 def existing_tags() -> set[str]:
@@ -688,8 +774,9 @@ def publish(
 
     Raises:
         SystemExit: when the run is not one of the channel, when it did not
-            succeed and the channel requires it, or when its wheels are not
-            the ones of the version of the branch.
+            build and test the wheels of every platform and the channel
+            requires it, or when its wheels are not the ones of the version
+            of the branch.
     """
     run = (
         gh_api(f"repos/{channel.repo}/actions/runs/{run_id}")
@@ -700,11 +787,17 @@ def publish(
         raise SystemExit(
             f"run {run['id']} is no {channel.event} of {channel.branch}"
         )
+    failed: list[tuple[str, str]] = []
     if run["conclusion"] != "success":
-        if channel.require_success:
+        if run["status"] != "completed":
+            raise SystemExit(f"run {run['id']} of {channel.branch} is {run['status']}")
+        reason = built_the_wheels(channel, run) if channel.require_success else None
+        if reason is not None:
             raise SystemExit(
-                f"run {run['id']} of {channel.branch} concluded {run['conclusion']}"
+                f"run {run['id']} of {channel.branch} concluded "
+                f"{run['conclusion']}: {reason}"
             )
+        failed = unsuccessful_jobs(channel, run["id"])
         print(
             f"run {run['id']} concluded {run['conclusion']}, "
             "publishing the wheels it built"
@@ -756,6 +849,13 @@ def publish(
         concluded = (
             "" if run["conclusion"] == "success" else f" (concluded `{run['conclusion']}`)"
         )
+        unsuccessful = (
+            "\n\nThe jobs of the run which did not succeed, none of them a "
+            "job of the wheels of a platform which is published:\n"
+            + "\n".join(f"- {name}: `{conclusion}`" for name, conclusion in failed)
+            if failed
+            else ""
+        )
         notes = (
             f"The wheels of [{channel.repo}@{run['head_sha'][:10]}]"
             f"(https://github.com/{channel.repo}/commit/{run['head_sha']}) on "
@@ -764,7 +864,7 @@ def publish(
             f"version `{base}` renamed to `{version}`.\n\n"
             f"The channel `{channel.name}` is {channel.description}.\n\n"
             f"Install with `--extra-index-url {PAGES_URL}/{channel.index}/`."
-            f"{carried}{incomplete}"
+            f"{carried}{incomplete}{unsuccessful}"
         )
         # the runners of the platforms the build has a wheel for
         github_output(
@@ -796,7 +896,7 @@ def main() -> None:
     """The command line."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
-    p = sub.add_parser("publish", help="publish the latest successful build")
+    p = sub.add_parser("publish", help="publish the latest build of the wheels")
     p.add_argument(
         "--channel",
         choices=sorted(CHANNELS),
