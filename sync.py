@@ -297,7 +297,7 @@ def reversion(wheel: Path, version: str, out: Path) -> Path:
             data = zin.read(info)
             if name == dist_info + "METADATA":
                 data, n = re.subn(
-                    rb"^Version: .*$", f"Version: {version}".encode(), data, count=1, flags=re.M
+                    rb"^Version: .*$", f"Version: {version}".encode(), data, count=1, flags=re.MULTILINE
                 )
                 if n != 1:
                     raise ValueError(f"no version in the metadata of {wheel.name}")
